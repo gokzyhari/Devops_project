@@ -1,0 +1,22 @@
+ARCHITECTURE — GraphQL Serverless + RDS (ASCII)
+
+                         ┌──────────────────────────────┐
+   Browser ──HTTPS──────▶│ CloudFront (SSL, caching)    │
+                         │   └─ OAC ─▶ S3 (React build) │  private bucket
+                         └──────────────────────────────┘
+   Browser ──HTTPS POST /graphql──▶ API Gateway (HTTP API)
+                                          │
+   ┌──────────────────────── VPC (2 AZs) ─┼────────────────────────────┐
+   │  Public subnets:  NAT GW (single, cost-optimized), (ALB if public)│
+   │  Private subnets:                                                 │
+   │     Lambda (TS GraphQL) ──▶ RDS PostgreSQL (encrypted, private)  │
+   │        │                                                          │
+   │        └──▶ Internal ALB ──▶ ECS Fargate GraphQL server ──▶ RDS   │
+   │                                 (autoscaling 1–4 tasks)           │
+   └───────────────────────────────────────────────────────────────────┘
+   Secrets Manager ── DB credentials ──▶ Lambda + ECS (IAM-scoped reads)
+   CloudWatch Logs/Metrics/Alarms ──▶ SNS (optional email alerts)
+   GitHub Actions (OIDC, no static keys) ──▶ S3/CloudFront, ECR→ECS,
+                                              Terraform apply (Lambda/infra)
+   Rollback: ECS circuit breaker + previous task-def, Lambda alias,
+             S3 versioning, git revert + terraform apply, RDS backups.

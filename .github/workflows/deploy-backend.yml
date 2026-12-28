@@ -1,0 +1,80 @@
+name: Deploy Backend
+
+on:
+  push:
+    branches: [main]
+    paths: ['lambda/**', 'graphql-server/**', 'terraform/**']
+  workflow_dispatch:
+
+permissions:
+  id-token: write # GitHub OIDC -> AWS, no static access keys
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Build Lambda bundle
+        working-directory: lambda
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          npm test
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Capture current ECS task definition (for rollback)
+        id: current
+        run: |
+          PREV=$(aws ecs describe-services \
+            --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}" \
+            --query 'services[0].taskDefinition' --output text 2>/dev/null || echo "none")
+          echo "prev_task_def=$PREV" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push GraphQL server image (tagged with git SHA)
+        run: |
+          aws ecr get-login-password --region "${{ vars.AWS_REGION }}" \
+            | docker login --username AWS --password-stdin "${{ vars.ECR_REPOSITORY }}"
+          docker build -t "${{ vars.ECR_REPOSITORY }}:${{ github.sha }}" \
+                       -t "${{ vars.ECR_REPOSITORY }}:latest" ./graphql-server
+          docker push "${{ vars.ECR_REPOSITORY }}:${{ github.sha }}"
+          docker push "${{ vars.ECR_REPOSITORY }}:latest"
+
+      - name: Terraform apply (infra + Lambda + ECS task definition)
+        working-directory: terraform
+        run: |
+          terraform init
+          terraform apply -auto-approve -var="image_tag=${{ github.sha }}"
+
+      - name: Wait for ECS service stability
+        run: |
+          aws ecs wait services-stable \
+            --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}"
+
+      - name: Smoke test GraphQL API
+        id: smoke
+        run: GRAPHQL_URL="${{ vars.VITE_GRAPHQL_URL }}" ./scripts/smoke-test.sh
+
+      - name: Rollback ECS on smoke-test failure
+        if: failure() && steps.current.outputs.prev_task_def != 'none'
+        run: |
+          echo "Smoke test failed — rolling back to ${{ steps.current.outputs.prev_task_def }}"
+          aws ecs update-service \
+            --cluster "${{ vars.ECS_CLUSTER }}" --service "${{ vars.ECS_SERVICE }}" \
+            --task-definition "${{ steps.current.outputs.prev_task_def }}"
+          aws ecs wait services-stable \
+            --cluster "${{ vars.ECS_CLUSTER }}" --services "${{ vars.ECS_SERVICE }}"
+          exit 1
+      # Notes: ECS deployment circuit breaker also auto-rolls-back failed
+      # deployments. Lambda rollback = git revert + re-run (previous zip),
+      # or shift the SAM 'live' alias to the previous version.

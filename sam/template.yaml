@@ -1,0 +1,63 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Alternative deployment for the Lambda GraphQL tier only (Terraform in
+  ../terraform is the primary path and also creates VPC/RDS/ECS/S3).
+  This template assumes VPC, private subnets, security group and the DB
+  secret already exist; pass them as parameters.
+
+Parameters:
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  DbSecretArn:
+    Type: String
+    Description: ARN of the Secrets Manager secret with DB credentials
+  GraphqlServerUrl:
+    Type: String
+    Default: ''
+    Description: Internal ALB URL of the Fargate GraphQL server (optional)
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 15
+    Tracing: Active
+
+Resources:
+  GraphqlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      # Build first: cd ../lambda && npm ci && npm run build
+      CodeUri: ../lambda/
+      Handler: dist/handler.handler
+      AutoPublishAlias: live # enables alias-based rollback to previous version
+      ReservedConcurrentExecutions: 10
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: [!Ref LambdaSecurityGroupId]
+      Environment:
+        Variables:
+          DB_SECRET_ARN: !Ref DbSecretArn
+          GRAPHQL_SERVER_URL: !Ref GraphqlServerUrl
+          CORS_ORIGIN: '*'
+      Policies:
+        - Statement:
+            - Sid: ReadOwnDbSecretOnly
+              Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref DbSecretArn
+      Events:
+        GraphqlApi:
+          Type: HttpApi
+          Properties:
+            Path: /graphql
+            Method: POST
+
+Outputs:
+  GraphqlApiUrl:
+    Description: Public GraphQL endpoint
+    Value: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/graphql'

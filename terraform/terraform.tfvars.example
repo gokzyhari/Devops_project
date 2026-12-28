@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars and edit. No secrets belong in this file.
+aws_region   = "ap-south-1"
+project_name = "devops-assessment"
+alarm_email  = "" # e.g. "you@example.com"
+# domain_name         = "app.example.com"
+# acm_certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/..."
